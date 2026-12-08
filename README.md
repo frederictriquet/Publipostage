@@ -37,6 +37,9 @@ export YOUTUBE_CLIENT_SECRETS_FILE="/path/to/client_secrets.json"
 # Interactive mode (lists available media in configured directory)
 python publipostage.py
 
+# Publish a random media from the configured directory, without prompting
+python publipostage.py --auto
+
 # Publish to all platforms (default)
 python publipostage.py --video clip.mp4 --texte caption.txt
 

@@ -1190,6 +1190,10 @@ def main():
         help="Visibilité YouTube (défaut : private)",
     )
     parser.add_argument(
+        "--auto", action="store_true",
+        help="Publie un média aléatoire de media_dir sans demander (comme Entrée dans le menu)",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true",
         help="Simule la publication sans poster",
     )
@@ -1203,11 +1207,19 @@ def main():
     global VERBOSE  # noqa: PLW0603 - flag de diagnostic global au processus
     VERBOSE = args.verbose
 
-    # Mode interactif si --video et --texte ne sont pas fournis
+    if args.auto and (args.video or args.texte):
+        parser.error("--auto est incompatible avec --video et --texte")
+
+    # Mode interactif (ou aléatoire avec --auto) si --video et --texte ne sont pas fournis
     if not args.video and not args.texte:
         if not media_dir:
             parser.error("--video et --texte requis (ou configurer media_dir dans config.toml)")
-        chosen = prompt_media_choice(list_available_media(media_dir))
+        available = list_available_media(media_dir)
+        if args.auto:
+            chosen = random.choice(available)
+            print(f"Choix aléatoire : {chosen}")
+        else:
+            chosen = prompt_media_choice(available)
         args.video = os.path.join(media_dir, f"{chosen}.mp4")
         args.texte = os.path.join(media_dir, f"{chosen}.txt")
     elif not args.video or not args.texte:
