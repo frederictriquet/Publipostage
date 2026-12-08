@@ -2,12 +2,16 @@
 """Publipostage - Publie des vidéos sur Instagram et TikTok depuis la ligne de commande."""
 
 import argparse
+import json
 import os
 import random
+import re
 import shutil
+import subprocess
 import sys
 import time
 import tomllib
+import traceback
 
 import requests
 
@@ -16,13 +20,97 @@ from instagram_auth import get_instagram_token
 INSTAGRAM_API = "https://graph.instagram.com/v25.0"
 TIKTOK_API = "https://open.tiktokapis.com/v2"
 LITTERBOX_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
-TMPFILES_URL = "https://tmpfiles.org/api/v1/upload"
+UGUU_URL = "https://uguu.se/upload?output=text"
+CATBOX_URL = "https://catbox.moe/user/api.php"
 TEMP_HOST_RETENTION = "72h"
-# Taille maximale (Mo) : borne minimale commune aux hébergeurs supportés.
-TEMP_MAX_SIZE_MB = 200
+# Taille maximale (Mo) : borne haute, la limite réelle est déclarée par hébergeur.
+TEMP_MAX_SIZE_MB = 1000
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.toml")
 YT_TOKEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "youtube_token.json")
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+# --- Diagnostic ---
+
+VERBOSE = False
+
+
+def log(msg):
+    """Message normal sur stdout."""
+    print(msg)
+
+
+def err(msg):
+    """Message d'erreur sur stderr (toujours affiché)."""
+    print(msg, file=sys.stderr)
+
+
+def debug(msg):
+    """Message de diagnostic détaillé, affiché seulement avec --verbose."""
+    if VERBOSE:
+        print(f"  [debug] {msg}", file=sys.stderr)
+
+
+def redact(text):
+    """Masque les tokens dans un texte destiné à l'affichage."""
+    text = re.sub(r"(access_token=)[^&\s'\"]+", r"\1<TOKEN>", text)
+    return re.sub(r"(Bearer )\S+", r"\1<TOKEN>", text)
+
+
+def indent(text, prefix="    "):
+    """Indente chaque ligne d'un bloc de texte."""
+    return "\n".join(prefix + line for line in str(text).splitlines())
+
+
+def describe_response(resp, max_body=2000):
+    """Décrit une réponse HTTP : statut, headers utiles, corps (tronqué)."""
+    body = resp.text or ""
+    truncated = f"... [{len(body)} octets au total]" if len(body) > max_body else ""
+    lines = [
+        f"HTTP {resp.status_code} {resp.reason}",
+        f"URL      : {redact(resp.url)}",
+        f"Type     : {resp.headers.get('Content-Type', '?')}",
+        f"Corps    : {redact(body[:max_body])}{truncated}",
+    ]
+    trace = resp.headers.get("x-fb-trace-id") or resp.headers.get("x-fb-rev")
+    if trace:
+        lines.append(f"Trace    : {trace}")
+    return "\n".join(lines)
+
+
+def format_meta_error(resp):
+    """Formate l'erreur d'une réponse Meta/Instagram en exploitant tous ses champs.
+
+    L'API Graph renvoie un objet `error` riche (message, code, subcode, message
+    utilisateur, fbtrace_id) qu'il faut restituer intégralement : c'est la seule
+    information exploitable pour diagnostiquer un refus.
+    """
+    try:
+        payload = resp.json()
+    except ValueError:
+        return describe_response(resp)
+
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return describe_response(resp)
+
+    lines = [f"HTTP {resp.status_code} — {error.get('message', 'erreur sans message')}"]
+    fields = [
+        ("Type", error.get("type")),
+        ("Code", error.get("code")),
+        ("Sous-code", error.get("error_subcode")),
+        ("Titre utilisateur", error.get("error_user_title")),
+        ("Message utilisateur", error.get("error_user_msg")),
+        ("fbtrace_id", error.get("fbtrace_id")),
+    ]
+    lines += [f"{label:<20}: {value}" for label, value in fields if value not in (None, "")]
+
+    code = error.get("error_subcode") or error.get("code")
+    hint = IG_ERROR_CODES.get(code) if isinstance(code, int) else None
+    if hint:
+        lines.append(f"{'Signification':<20}: {hint}")
+    lines.append(f"{'Endpoint':<20}: {resp.request.method} {redact(resp.url)}")
+    return "\n".join(lines)
 
 
 def load_config():
@@ -67,72 +155,273 @@ def timestamp_to_ms(ts):
     return int(seconds * 1000)
 
 
-def _upload_litterbox(file_path):
-    """Upload sur litterbox (catbox). Retourne l'URL brute du corps de la réponse."""
-    with open(file_path, "rb") as f:
-        resp = requests.post(
-            LITTERBOX_URL,
-            data={"reqtype": "fileupload", "time": TEMP_HOST_RETENTION},
-            files={"fileToUpload": (os.path.basename(file_path), f)},
-            timeout=600,
+def probe_video(video_path):
+    """Sonde la vidéo avec ffprobe. Retourne un dict, ou None si ffprobe est absent.
+
+    Sert à détecter localement ce qu'Instagram refuserait (codec, durée, ratio) au lieu
+    d'attendre un `status_code=ERROR` cinq minutes après l'upload.
+    """
+    if not shutil.which("ffprobe"):
+        debug("ffprobe absent : contrôle local du média désactivé")
+        return None
+    cmd = [
+        "ffprobe", "-v", "error", "-print_format", "json",
+        "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
+        video_path,
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=True)
+    except (subprocess.SubprocessError, OSError) as exc:
+        err(f"  Avertissement : ffprobe a échoué ({type(exc).__name__} : {exc}), "
+            "contrôle local du média ignoré")
+        return None
+
+    try:
+        data = json.loads(out.stdout)
+    except ValueError as exc:
+        err(f"  Avertissement : sortie ffprobe illisible ({exc})")
+        return None
+
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    return {
+        "duration": float(data.get("format", {}).get("duration") or 0),
+        "codec": video.get("codec_name"),
+        "width": video.get("width"),
+        "height": video.get("height"),
+        "audio_codec": audio.get("codec_name") if audio else None,
+    }
+
+
+def check_reels_constraints(info):
+    """Retourne la liste des contraintes Reels violées par la vidéo sondée."""
+    problems = []
+    if not info:
+        return problems
+    if info["codec"] and info["codec"] not in ("h264", "hevc"):
+        problems.append(
+            f"codec vidéo {info['codec']} (Instagram attend H.264, éventuellement HEVC) "
+            "→ erreur 2207026 probable"
         )
-    resp.raise_for_status()
-    # litterbox retourne directement l'URL brute dans le corps de la réponse.
+    if info["audio_codec"] and info["audio_codec"] != "aac":
+        problems.append(f"codec audio {info['audio_codec']} (Instagram attend AAC)")
+    if info["audio_codec"] is None:
+        problems.append("aucune piste audio (les Reels sans audio sont souvent rejetés)")
+    if info["duration"] and not 3 <= info["duration"] <= 900:
+        problems.append(
+            f"durée {info['duration']:.1f}s hors des bornes Reels (3s à 15min)"
+        )
+    if info["width"] and info["height"]:
+        ratio = info["width"] / info["height"]
+        if not 0.01 <= ratio <= 10:
+            problems.append(f"dimensions aberrantes {info['width']}x{info['height']}")
+        elif not 0.5 <= ratio <= 0.5626:
+            problems.append(
+                f"ratio {ratio:.3f} ({info['width']}x{info['height']}) hors du format "
+                "vertical attendu (9:16 = 0.5625) : Instagram recadrera ou refusera"
+            )
+    return problems
+
+
+class TempHostError(RuntimeError):
+    """Échec d'un hébergeur temporaire (upload ou URL résultante inutilisable)."""
+
+
+def verify_public_url(url, expected_kind, expected_size=None):
+    """Vérifie qu'une URL sert bien le média attendu, publiquement et sans auth.
+
+    Instagram télécharge la vidéo depuis cette URL : si l'hébergeur renvoie une page
+    HTML (interstitiel, expiration, quota), le container part en ERROR sans que rien
+    ne l'indique côté API. On télécharge donc le début du fichier pour contrôler le
+    type MIME, la taille et la signature binaire AVANT d'envoyer l'URL à la plateforme.
+
+    Lève TempHostError avec le détail exact de ce qui a été servi.
+    """
+    try:
+        resp = requests.get(url, stream=True, timeout=60, headers={"Range": "bytes=0-2047"})
+    except requests.RequestException as exc:
+        raise TempHostError(f"URL injoignable ({type(exc).__name__} : {exc})") from exc
+
+    with resp:
+        if resp.status_code not in (200, 206):
+            raise TempHostError(
+                f"l'URL répond HTTP {resp.status_code} {resp.reason} "
+                f"(attendu 200/206)\n{indent(describe_response(resp))}"
+            )
+        content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        length = resp.headers.get("Content-Length")
+        head = next(resp.iter_content(2048), b"")
+
+    debug(f"vérification {url} -> {content_type}, {length} octets, redirections : {len(resp.history)}")
+
+    if content_type.startswith("text/") or head[:15].lstrip().lower().startswith((b"<!doctype", b"<html")):
+        raise TempHostError(
+            f"l'URL sert une page HTML au lieu du média "
+            f"(Content-Type: {content_type or 'inconnu'}, {length or '?'} octets).\n"
+            f"    Début du contenu : {head[:120]!r}\n"
+            f"    L'hébergeur a probablement expiré le fichier ou renvoie un interstitiel ; "
+            f"Instagram téléchargerait ce HTML et rejetterait le média."
+        )
+
+    kind_ok = {
+        "video": lambda ct: ct.startswith("video/") or ct in ("application/octet-stream", "binary/octet-stream"),
+        "image": lambda ct: ct.startswith("image/") or ct in ("application/octet-stream", "binary/octet-stream"),
+    }[expected_kind]
+    if content_type and not kind_ok(content_type):
+        raise TempHostError(
+            f"type de contenu inattendu : {content_type} (attendu {expected_kind}/*)"
+        )
+
+    if expected_kind == "video" and head[4:8] != b"ftyp":
+        raise TempHostError(
+            f"le contenu servi n'est pas un MP4 valide "
+            f"(signature attendue 'ftyp', reçu {head[:12]!r})"
+        )
+
+    # Content-Length d'une réponse partielle ne vaut que pour le fragment demandé :
+    # on ne compare la taille que sur une réponse complète (200).
+    if expected_size and resp.status_code == 200 and length and abs(int(length) - expected_size) > 1024:
+        raise TempHostError(
+            f"taille servie incohérente : {int(length)} octets contre "
+            f"{expected_size} attendus (fichier tronqué ou remplacé)"
+        )
+
+    return content_type or "?"
+
+
+def _post_file(name, url, file_path, *, field, extra=None, attempts=3):
+    """POST multipart d'un fichier, avec retry sur les erreurs serveur transitoires.
+
+    Retourne la réponse. Lève TempHostError avec le détail HTTP en cas d'échec.
+    """
+    for attempt in range(attempts):
+        with open(file_path, "rb") as f:
+            try:
+                resp = requests.post(
+                    url,
+                    data=extra or {},
+                    files={field: (os.path.basename(file_path), f)},
+                    timeout=600,
+                )
+            except requests.RequestException as exc:
+                if attempt == attempts - 1:
+                    raise TempHostError(f"réseau injoignable — {type(exc).__name__} : {exc}") from exc
+                reason = f"{type(exc).__name__} : {exc}"
+            else:
+                if resp.ok:
+                    return resp
+                if resp.status_code < 500 or attempt == attempts - 1:
+                    raise TempHostError(
+                        f"upload refusé\n{indent(describe_response(resp, max_body=400))}"
+                    )
+                reason = f"HTTP {resp.status_code} {resp.reason}"
+
+        delay = 5 * (attempt + 1)
+        err(f"  Hébergeur {name} : {reason}, nouvelle tentative dans {delay}s...")
+        time.sleep(delay)
+
+    raise TempHostError("échec après plusieurs tentatives")
+
+
+def _plain_url_response(name, resp):
+    """Valide une réponse dont le corps est censé être l'URL brute du fichier."""
     url = resp.text.strip()
     if not url.startswith("http"):
-        raise RuntimeError(
-            f"Réponse inattendue de l'hébergeur (HTTP {resp.status_code}, "
-            f"{len(resp.content)} octets) : {url!r}"
+        raise TempHostError(
+            f"réponse inattendue de {name} (HTTP {resp.status_code}, "
+            f"{len(resp.content)} octets) : {url[:200]!r}"
         )
     return url
 
 
-def _upload_tmpfiles(file_path):
-    """Upload sur tmpfiles.org. Retourne l'URL directe (via insertion de /dl/)."""
-    with open(file_path, "rb") as f:
-        resp = requests.post(
-            TMPFILES_URL,
-            files={"file": (os.path.basename(file_path), f)},
-            timeout=600,
-        )
-    resp.raise_for_status()
-    # tmpfiles.org retourne une URL de page ; on insère /dl/ pour le lien direct.
-    url = resp.json()["data"]["url"]
-    return url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+def _upload_litterbox(file_path):
+    """Upload sur litterbox (catbox, rétention 72 h). Retourne l'URL directe."""
+    resp = _post_file(
+        "litterbox", LITTERBOX_URL, file_path,
+        field="fileToUpload",
+        extra={"reqtype": "fileupload", "time": TEMP_HOST_RETENTION},
+    )
+    return _plain_url_response("litterbox", resp)
 
 
-# Hébergeurs temporaires, essayés dans l'ordre (fallback si l'un est en panne).
+def _upload_uguu(file_path):
+    """Upload sur uguu.se (rétention 3 h). Retourne l'URL directe."""
+    resp = _post_file("uguu", UGUU_URL, file_path, field="files[]")
+    return _plain_url_response("uguu", resp)
+
+
+def _upload_catbox(file_path):
+    """Upload sur catbox.moe. ATTENTION : hébergement permanent, pas temporaire."""
+    resp = _post_file(
+        "catbox", CATBOX_URL, file_path,
+        field="fileToUpload",
+        extra={"reqtype": "fileupload"},
+    )
+    url = _plain_url_response("catbox", resp)
+    err(f"  Attention : catbox héberge le fichier de façon PERMANENTE ({url})")
+    return url
+
+
+# Hébergeurs essayés dans l'ordre (fallback si l'un est en panne ou sert une URL morte).
+# max_mb : limite annoncée par l'hébergeur ; on saute ceux qui ne peuvent pas prendre le fichier.
 TEMP_HOSTS = [
-    ("litterbox", _upload_litterbox),
-    ("tmpfiles", _upload_tmpfiles),
+    ("litterbox", _upload_litterbox, 1000),
+    ("uguu", _upload_uguu, 128),
+    ("catbox", _upload_catbox, 200),
 ]
 
 
-def upload_temp(file_path):
-    """Upload un fichier sur un hébergement temporaire, retourne l'URL publique.
+def upload_temp(file_path, kind="video"):
+    """Upload un fichier sur un hébergement temporaire, retourne l'URL publique vérifiée.
 
     Essaie chaque hébergeur de TEMP_HOSTS à tour de rôle : si le premier échoue
-    (panne, timeout, réponse invalide), on bascule sur le suivant.
+    (panne, timeout, réponse invalide) OU si l'URL produite ne sert pas réellement
+    le média (page HTML, fichier expiré), on bascule sur le suivant.
     """
-    file_size = os.path.getsize(file_path) / (1024 * 1024)
+    size_bytes = os.path.getsize(file_path)
+    file_size = size_bytes / (1024 * 1024)
     if file_size > TEMP_MAX_SIZE_MB:
-        print(
+        err(
             f"Erreur : fichier trop volumineux ({file_size:.0f} Mo, "
-            f"max {TEMP_MAX_SIZE_MB} Mo)",
-            file=sys.stderr,
+            f"max {TEMP_MAX_SIZE_MB} Mo)"
         )
         sys.exit(1)
 
     errors = []
-    for name, uploader in TEMP_HOSTS:
+    for name, uploader, max_mb in TEMP_HOSTS:
+        if file_size > max_mb:
+            detail = f"fichier trop gros pour cet hébergeur ({file_size:.0f} Mo > {max_mb} Mo)"
+            errors.append((name, detail))
+            err(f"  Hébergeur {name} ignoré : {detail}")
+            continue
+
         try:
-            return uploader(file_path)
+            url = uploader(file_path)
         except Exception as exc:  # noqa: BLE001 - on veut basculer quel que soit l'échec
-            errors.append(f"{name} : {exc}")
-            print(f"  Hébergeur {name} indisponible ({exc})", file=sys.stderr)
+            detail = f"{type(exc).__name__} : {exc}"
+            errors.append((name, detail))
+            err(f"  Hébergeur {name} indisponible :")
+            err(indent(detail, "    "))
+            debug(traceback.format_exc())
+            continue
+
+        try:
+            content_type = verify_public_url(url, kind, expected_size=size_bytes)
+        except TempHostError as exc:
+            detail = f"URL {url} inutilisable — {exc}"
+            errors.append((name, detail))
+            err(f"  Hébergeur {name} rejeté :")
+            err(indent(detail, "    "))
+            continue
+
+        debug(f"hébergeur {name} validé : {url} ({content_type})")
+        return url
 
     raise RuntimeError(
-        "Tous les hébergeurs temporaires ont échoué :\n  - " + "\n  - ".join(errors)
+        "Aucun hébergeur temporaire n'a fourni une URL exploitable :\n"
+        + "\n".join(f"  - {name} : {detail}" for name, detail in errors)
+        + "\n  Vérifie ta connexion, ou ajoute un hébergeur dans TEMP_HOSTS."
     )
 
 
@@ -140,6 +429,139 @@ def upload_temp(file_path):
 
 IG_MAX_RETRIES = 3
 IG_RETRY_BACKOFF = [5, 15, 30]  # seconds between attempts
+# A container ending in ERROR cannot be reused: recreate it. Measured failure rate on a
+# valid media/URL is around 50%, so 4 attempts bring the odds of success above 90%.
+IG_CONTAINER_ATTEMPTS = 4
+# Backoff before recreating a failed container. Kept long on purpose: a container ending
+# in ERROR often coincides with Meta throttling the app, which needs time to clear.
+IG_CONTAINER_BACKOFF = [30, 60, 120]
+# Rate-limit errors (code 4) are transitory, unlike other 4xx: they get their own retry.
+IG_RATE_LIMIT_CODES = {4, 17, 32, 613}
+IG_RATE_LIMIT_BACKOFF = [60, 180]
+
+# Dernier état de quota renvoyé par l'API, pour l'inclure dans les diagnostics.
+LAST_IG_USAGE = {}
+
+# Codes d'erreur de publication Meta (error.code / error_subcode et status Container).
+# Source : docs Meta "Content Publishing - Error Codes".
+IG_ERROR_CODES = {
+    2207001: "Erreur serveur Instagram, réessayer plus tard",
+    2207003: "Timeout au téléchargement du média depuis l'URL fournie",
+    2207004: "Image trop volumineuse (max 8 Mo)",
+    2207005: "Format d'image non supporté (JPEG requis)",
+    2207006: "Média introuvable à l'URL fournie, ou accès refusé",
+    2207008: "Container expiré ou inexistant (validité 24 h)",
+    2207009: "Ratio d'image invalide (doit être entre 4:5 et 1.91:1)",
+    2207010: "Caption trop longue (max 2200 caractères)",
+    2207020: "Média expiré : recréer le container",
+    2207023: "Type de média inconnu",
+    2207026: "Format vidéo non supporté (MP4/MOV, H.264 + AAC requis) — "
+             "vérifie aussi que l'URL sert bien la vidéo et non une page HTML",
+    2207027: "Média pas encore prêt à la publication",
+    2207028: "Carrousel invalide (2 à 10 éléments requis)",
+    2207032: "Échec de création du container côté Instagram",
+    2207035: "Tags produits invalides",
+    2207036: "Tags produits : permissions insuffisantes",
+    2207037: "Tags produits : coordonnées invalides",
+    2207040: "Trop de mentions (@) dans la caption",
+    2207050: "Compte Instagram restreint ou inactif",
+    2207051: "Publication bloquée : activité considérée comme spam",
+    2207052: "URI du média inaccessible pour Instagram (URL privée, expirée ou 4xx)",
+    2207053: "Erreur inconnue au téléchargement de la vidéo",
+    2207057: "thumb_offset hors de la durée de la vidéo",
+    190: "Token d'accès invalide ou expiré — relance `python instagram_auth.py`",
+    10: "Permission manquante sur l'app (instagram_business_content_publish)",
+    100: "Paramètre invalide ou champ inexistant dans la requête",
+    4: "Quota d'appels API dépassé",
+}
+
+
+def _is_rate_limited(resp):
+    """Vrai si la réponse est un throttle Meta (transitoire), pas un refus définitif."""
+    if resp.status_code not in (400, 403, 429):
+        return False
+    try:
+        error = resp.json().get("error", {})
+    except ValueError:
+        return resp.status_code == 429
+    return error.get("code") in IG_RATE_LIMIT_CODES
+
+
+def record_ig_usage(resp):
+    """Mémorise les en-têtes de quota Meta et alerte quand on approche du plafond.
+
+    Meta renvoie l'usage courant dans `x-app-usage` / `x-business-use-case-usage`.
+    Un dépassement se traduit ensuite par un 403 code 4, et — observé sur ce compte —
+    par des containers qui finissent en ERROR sans explication : ces compteurs sont donc
+    la seule alerte précoce disponible.
+    """
+    for header in ("x-app-usage", "x-business-use-case-usage", "x-ad-account-usage"):
+        raw = resp.headers.get(header)
+        if not raw:
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            value = raw
+        LAST_IG_USAGE[header] = value
+        debug(f"{header}: {raw}")
+
+        # Les pourcentages sont imbriqués différemment selon l'en-tête : on ratisse.
+        percents = [v for v in re.findall(r"\d+", raw)] if isinstance(value, str) else []
+        if isinstance(value, dict):
+            percents = [str(v) for v in value.values() if isinstance(v, (int, float))]
+        elif isinstance(value, list):
+            percents = [
+                str(v) for entry in value for v in (entry or {}).values()
+                if isinstance(v, (int, float))
+            ]
+        high = [int(v) for v in percents if v.isdigit() and int(v) >= 75]
+        if high:
+            err(
+                f"  Attention : quota API Instagram à {max(high)}% ({header}) — "
+                "au-delà, Meta renvoie des erreurs 403 et des containers en ERROR."
+            )
+
+
+def ig_usage_report(token, account_id=None):
+    """Rapport de quota : plafond de publication 24 h + derniers en-têtes d'usage."""
+    lines = []
+    if account_id:
+        try:
+            resp = _ig_request(
+                "GET",
+                f"{INSTAGRAM_API}/{account_id}/content_publishing_limit",
+                retry=False,
+                params={"fields": "config,quota_usage", "access_token": token},
+            )
+            entries = resp.json().get("data") or [{}]
+            config = entries[0].get("config", {})
+            used = entries[0].get("quota_usage")
+            total = config.get("quota_total")
+            window = config.get("quota_duration")
+            lines.append(
+                f"Quota publication : {used}/{total} sur "
+                f"{(window or 0) // 3600} h"
+                + ("  ← PLAFOND ATTEINT" if used is not None and used == total else "")
+            )
+        except InstagramError as exc:
+            lines.append(f"Quota publication : indisponible ({exc.summary})")
+
+    if LAST_IG_USAGE:
+        for header, value in LAST_IG_USAGE.items():
+            lines.append(f"{header} : {json.dumps(value, ensure_ascii=False)}")
+    else:
+        lines.append("Aucun en-tête de quota reçu de l'API.")
+    return "\n".join(lines)
+
+
+class InstagramError(RuntimeError):
+    """Erreur Instagram porteuse du détail complet renvoyé par l'API."""
+
+    def __init__(self, summary, detail=None):
+        self.summary = summary
+        self.detail = detail
+        super().__init__(summary if not detail else f"{summary}\n{indent(detail)}")
 
 
 def _ig_request(method, url, *, retry=True, **kwargs):
@@ -148,35 +570,92 @@ def _ig_request(method, url, *, retry=True, **kwargs):
     Les 5xx (et erreurs réseau) sont réessayés avec backoff : un 500 corps vide de
     graph.instagram.com est généralement un incident transitoire côté Meta.
     Les 4xx (token, requête invalide) ne sont PAS réessayés — ils ne se résoudront pas seuls.
+
+    Toute erreur définitive est levée en InstagramError contenant l'intégralité de la
+    réponse Meta (message, code, sous-code, fbtrace_id), pas un HTTPError générique.
     """
     kwargs.setdefault("timeout", 30)
+    debug(f"{method} {url}")
+    rate_limited = 0
     for attempt in range(IG_MAX_RETRIES):
         last = attempt == IG_MAX_RETRIES - 1
         try:
             resp = requests.request(method, url, **kwargs)
         except requests.RequestException as exc:
             if not retry or last:
-                raise
-            reason = str(exc)
+                raise InstagramError(
+                    f"échec réseau vers l'API Instagram ({type(exc).__name__})",
+                    f"{exc}\nEndpoint : {method} {url}",
+                ) from exc
+            reason = f"{type(exc).__name__} : {exc}"
         else:
+            debug(f"-> HTTP {resp.status_code} ({len(resp.content)} octets)")
+            record_ig_usage(resp)
             if resp.ok:
                 return resp
-            # 4xx : erreur définitive, on ne réessaie pas.
+
+            # Un rate limit (code 4 & co) est transitoire : on attend plus longtemps
+            # et on réessaie, contrairement aux autres 4xx qui ne se résoudront pas.
+            if _is_rate_limited(resp) and retry and rate_limited < len(IG_RATE_LIMIT_BACKOFF):
+                delay = IG_RATE_LIMIT_BACKOFF[rate_limited]
+                rate_limited += 1
+                err(
+                    f"  Instagram : quota d'appels API dépassé, pause de {delay}s "
+                    f"avant nouvelle tentative ({rate_limited}/{len(IG_RATE_LIMIT_BACKOFF)})..."
+                )
+                debug(format_meta_error(resp))
+                time.sleep(delay)
+                continue
+
+            # Autres 4xx : erreur définitive, on ne réessaie pas.
             if resp.status_code < 500 or not retry or last:
-                print(f"  Erreur API Instagram : {resp.status_code} {resp.text}", file=sys.stderr)
-                resp.raise_for_status()
-            reason = f"HTTP {resp.status_code}"
+                raise InstagramError(
+                    f"appel API refusé (HTTP {resp.status_code})",
+                    format_meta_error(resp),
+                )
+            reason = f"HTTP {resp.status_code} {resp.reason} — {redact(resp.text[:300]) or 'corps vide'}"
 
         delay = IG_RETRY_BACKOFF[min(attempt, len(IG_RETRY_BACKOFF) - 1)]
-        print(
+        err(
             f"  Instagram : erreur serveur ({reason}), nouvelle tentative "
-            f"dans {delay}s ({attempt + 2}/{IG_MAX_RETRIES})...",
-            file=sys.stderr,
+            f"dans {delay}s ({attempt + 2}/{IG_MAX_RETRIES})..."
         )
         time.sleep(delay)
 
     # Ne devrait jamais être atteint : la dernière itération lève toujours.
-    raise RuntimeError("Instagram : échec après plusieurs tentatives")
+    raise InstagramError("échec après plusieurs tentatives")
+
+
+# Champs de container tentés dans l'ordre : Graph rejette la requête entière si un
+# champ n'existe pas (#100), on dégrade donc jusqu'à obtenir une réponse.
+IG_CONTAINER_FIELDS = [
+    "id,status,status_code,video_status",
+    "id,status,status_code",
+    "id,status_code",
+    "id",
+]
+
+
+def ig_container_details(container_id, token):
+    """Récupère le maximum d'informations disponibles sur un container.
+
+    Retourne (dict des données, liste des champs refusés par l'API).
+    """
+    rejected = []
+    for fields in IG_CONTAINER_FIELDS:
+        try:
+            resp = _ig_request(
+                "GET",
+                f"{INSTAGRAM_API}/{container_id}",
+                retry=False,
+                params={"fields": fields, "access_token": token},
+            )
+        except InstagramError as exc:
+            rejected.append(fields)
+            debug(f"champs '{fields}' refusés : {exc.summary}")
+            continue
+        return resp.json(), rejected
+    return {}, rejected
 
 
 def ig_create_container(account_id, token, video_url, caption, thumb_offset=None, cover_url=None):
@@ -193,33 +672,89 @@ def ig_create_container(account_id, token, video_url, caption, thumb_offset=None
         data["cover_url"] = cover_url
 
     resp = _ig_request("POST", f"{INSTAGRAM_API}/{account_id}/media", data=data)
-    return resp.json()["id"]
+    payload = resp.json()
+    container_id = payload.get("id")
+    if not container_id:
+        raise InstagramError(
+            "l'API n'a retourné aucun id de container",
+            f"Réponse : {json.dumps(payload, ensure_ascii=False)}",
+        )
+    return container_id
 
 
-def ig_wait_for_ready(container_id, token, timeout=300, interval=5):
-    """Attend que le container Instagram soit prêt."""
+def ig_diagnose_container(container_id, token, video_url, account_id=None):
+    """Construit un rapport de diagnostic complet pour un container en échec."""
+    data, rejected = ig_container_details(container_id, token)
+    lines = [f"Container   : {container_id}"]
+    if data:
+        lines.append(f"Réponse API : {json.dumps(data, ensure_ascii=False, indent=2)}")
+    else:
+        lines.append("Réponse API : aucune information exploitable retournée")
+    if rejected:
+        lines.append(f"Champs non supportés par l'API : {', '.join(rejected)}")
+
+    # `status` contient parfois "Error: <code> ..." : on en extrait le code documenté.
+    raw = " ".join(str(v) for v in data.values())
+    for code in {int(m) for m in re.findall(r"\b(2207\d{3}|\b19\d)\b", raw)}:
+        if code in IG_ERROR_CODES:
+            lines.append(f"Code {code} : {IG_ERROR_CODES[code]}")
+
+    if video_url:
+        lines.append(f"URL source  : {video_url}")
+        try:
+            content_type = verify_public_url(video_url, "video")
+        except TempHostError as exc:
+            lines.append(f"URL source INVALIDE au moment du diagnostic : {exc}")
+        else:
+            lines.append(
+                f"URL source toujours valide et téléchargeable ({content_type}), "
+                "l'hébergement est donc hors de cause.\n"
+                "Meta ne fournit aucun détail sur ce type d'ERROR. Mesuré sur ce compte : "
+                "un même média à la même URL alterne ERROR et FINISHED d'un essai à l'autre "
+                "(~50 % d'échec), sans lien avec la caption ni thumb_offset. "
+                "Si toutes les tentatives échouent, réessaie plus tard ; en cas d'échec "
+                "persistant, vérifie le statut du compte "
+                "(instagram.com/accounts/account_status/)."
+            )
+
+    lines.append(indent(ig_usage_report(token, account_id), "").strip() or "")
+    return "\n".join(line for line in lines if line)
+
+
+def ig_wait_for_ready(container_id, token, video_url=None, account_id=None, timeout=300, interval=5):
+    """Attend que le container Instagram soit prêt.
+
+    Lève InstagramError avec un diagnostic complet en cas d'échec ou de timeout :
+    `status_code` seul ("ERROR") ne dit rien d'exploitable.
+    """
     elapsed = 0
+    last_data = {}
     while elapsed < timeout:
         resp = _ig_request(
             "GET",
             f"{INSTAGRAM_API}/{container_id}",
             params={"fields": "status_code,status", "access_token": token},
         )
-        data = resp.json()
-        status = data.get("status_code")
+        last_data = resp.json()
+        status = last_data.get("status_code")
 
         if status == "FINISHED":
             return True
-        if status == "ERROR":
-            print(f"  Erreur Instagram : {data.get('status')}", file=sys.stderr)
-            return False
+        if status in ("ERROR", "EXPIRED"):
+            raise InstagramError(
+                f"le traitement du média a échoué (status_code={status})",
+                ig_diagnose_container(container_id, token, video_url, account_id),
+            )
 
-        print(f"  Instagram : {status}...")
+        log(f"  Instagram : {status}... ({elapsed}s)")
         time.sleep(interval)
         elapsed += interval
 
-    print("  Instagram : timeout", file=sys.stderr)
-    return False
+    raise InstagramError(
+        f"timeout après {timeout}s d'attente "
+        f"(dernier statut : {last_data.get('status_code', 'inconnu')})",
+        ig_diagnose_container(container_id, token, video_url),
+    )
 
 
 def ig_publish(account_id, container_id, token):
@@ -233,25 +768,86 @@ def ig_publish(account_id, container_id, token):
 
 
 def publish_instagram(account_id, token, video_url, caption, thumb_offset=None, cover_url=None):
-    """Flux complet de publication Instagram."""
-    print("\n[Instagram]")
-    print("  Création du container...")
-    container_id = ig_create_container(
-        account_id, token, video_url, caption,
-        thumb_offset=thumb_offset, cover_url=cover_url,
-    )
+    """Flux complet de publication Instagram.
 
-    print("  Traitement...")
-    if not ig_wait_for_ready(container_id, token):
-        return False
+    Un container qui finit en ERROR est définitivement perdu : il faut en recréer un.
+    Ce `status_code=ERROR` est largement intermittent côté Meta (mesuré ~50 % d'échec
+    sur un média et une URL par ailleurs valides), donc on recrée le container jusqu'à
+    IG_CONTAINER_ATTEMPTS fois avant de déclarer l'échec.
+    """
+    log("\n[Instagram]")
+    debug(f"compte {account_id}, vidéo {video_url}, thumb_offset={thumb_offset}, cover={cover_url}")
 
-    print("  Publication...")
-    result = ig_publish(account_id, container_id, token)
-    print(f"  OK ! ID : {result.get('id')}")
-    return True
+    for attempt in range(1, IG_CONTAINER_ATTEMPTS + 1):
+        log(f"  Création du container ({attempt}/{IG_CONTAINER_ATTEMPTS})...")
+        container_id = ig_create_container(
+            account_id, token, video_url, caption,
+            thumb_offset=thumb_offset, cover_url=cover_url,
+        )
+        log(f"  Container : {container_id}")
+
+        log("  Traitement...")
+        try:
+            ig_wait_for_ready(container_id, token, video_url=video_url, account_id=account_id)
+        except InstagramError as exc:
+            if attempt == IG_CONTAINER_ATTEMPTS:
+                raise InstagramError(
+                    f"{exc.summary} — {IG_CONTAINER_ATTEMPTS} tentatives infructueuses",
+                    exc.detail,
+                ) from exc
+            delay = IG_CONTAINER_BACKOFF[min(attempt - 1, len(IG_CONTAINER_BACKOFF) - 1)]
+            err(
+                f"  Instagram : {exc.summary}. Cet échec est fréquemment transitoire "
+                f"(throttling côté Meta) : nouveau container dans {delay}s..."
+            )
+            debug(exc.detail or "")
+            time.sleep(delay)
+            continue
+
+        log("  Publication...")
+        result = ig_publish(account_id, container_id, token)
+        log(f"  OK ! ID : {result.get('id')}")
+        if attempt > 1:
+            log(f"  (réussi à la {attempt}e tentative)")
+        return True
+
+    # Inatteignable : la dernière tentative publie ou lève.
+    raise InstagramError("échec inattendu du flux de publication")
 
 
 # --- TikTok ---
+
+
+class TikTokError(RuntimeError):
+    """Erreur TikTok porteuse du détail complet renvoyé par l'API."""
+
+    def __init__(self, summary, detail=None):
+        self.summary = summary
+        self.detail = detail
+        super().__init__(summary if not detail else f"{summary}\n{indent(detail)}")
+
+
+def _tt_request(method, url, token, **kwargs):
+    """Requête vers l'API TikTok, avec remontée intégrale des erreurs."""
+    kwargs.setdefault("timeout", 30)
+    headers = kwargs.pop("headers", {})
+    headers.setdefault("Authorization", f"Bearer {token}")
+    headers.setdefault("Content-Type", "application/json")
+    debug(f"{method} {url}")
+    try:
+        resp = requests.request(method, url, headers=headers, **kwargs)
+    except requests.RequestException as exc:
+        raise TikTokError(
+            f"échec réseau vers l'API TikTok ({type(exc).__name__})",
+            f"{exc}\nEndpoint : {method} {url}",
+        ) from exc
+
+    debug(f"-> HTTP {resp.status_code} ({len(resp.content)} octets)")
+    if not resp.ok:
+        raise TikTokError(
+            f"appel API refusé (HTTP {resp.status_code})", describe_response(resp)
+        )
+    return resp
 
 
 def tt_init_upload(token, caption, video_size, thumb_offset=None):
@@ -273,93 +869,139 @@ def tt_init_upload(token, caption, video_size, thumb_offset=None):
         },
     }
 
-    resp = requests.post(
-        f"{TIKTOK_API}/post/publish/video/init/",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json=data,
-        timeout=30,
+    resp = _tt_request(
+        "POST", f"{TIKTOK_API}/post/publish/video/init/", token, json=data
     )
-    if not resp.ok:
-        print(f"  Erreur API TikTok : {resp.status_code} {resp.text}", file=sys.stderr)
-        resp.raise_for_status()
     result = resp.json()
     error = result.get("error", {})
-    if error.get("code") != "ok":
-        raise RuntimeError(f"TikTok : {error.get('code')} - {error.get('message')}")
-    return result["data"]["publish_id"], result["data"]["upload_url"]
+    if error.get("code") not in ("ok", None):
+        raise TikTokError(
+            f"initialisation refusée : {error.get('code')}",
+            f"Message   : {error.get('message')}\n"
+            f"log_id    : {error.get('log_id')}\n"
+            f"Requête   : video_size={video_size}, thumb_offset={thumb_offset}",
+        )
+    payload = result.get("data") or {}
+    if not payload.get("publish_id") or not payload.get("upload_url"):
+        raise TikTokError(
+            "réponse d'initialisation incomplète",
+            json.dumps(result, ensure_ascii=False, indent=2),
+        )
+    return payload["publish_id"], payload["upload_url"]
 
 
 def tt_upload_video(upload_url, video_path, video_size):
     """Upload la vidéo sur TikTok."""
     with open(video_path, "rb") as f:
-        resp = requests.put(
-            upload_url,
-            headers={
-                "Content-Range": f"bytes 0-{video_size - 1}/{video_size}",
-                "Content-Type": "video/mp4",
-            },
-            data=f,
-            timeout=600,
+        try:
+            resp = requests.put(
+                upload_url,
+                headers={
+                    "Content-Range": f"bytes 0-{video_size - 1}/{video_size}",
+                    "Content-Type": "video/mp4",
+                },
+                data=f,
+                timeout=600,
+            )
+        except requests.RequestException as exc:
+            raise TikTokError(
+                f"échec réseau pendant l'upload ({type(exc).__name__})", str(exc)
+            ) from exc
+    if not resp.ok:
+        raise TikTokError(
+            f"upload de la vidéo refusé (HTTP {resp.status_code})", describe_response(resp)
         )
-    resp.raise_for_status()
 
 
 def tt_wait_for_publish(token, publish_id, timeout=300, interval=5):
-    """Attend que la vidéo TikTok soit publiée."""
+    """Attend que la vidéo TikTok soit publiée.
+
+    Lève TikTokError avec la réponse complète en cas d'échec ou de timeout.
+    """
     elapsed = 0
+    data = {}
     while elapsed < timeout:
-        resp = requests.post(
+        resp = _tt_request(
+            "POST",
             f"{TIKTOK_API}/post/publish/status/fetch/",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+            token,
             json={"publish_id": publish_id},
-            timeout=30,
         )
-        resp.raise_for_status()
         data = resp.json()
-        status = data.get("data", {}).get("status")
+        status = (data.get("data") or {}).get("status")
 
         if status == "PUBLISH_COMPLETE":
             return True
-        if status == "FAILED":
-            fail = data.get("data", {}).get("fail_reason", "inconnu")
-            print(f"  Erreur TikTok : {fail}", file=sys.stderr)
-            return False
+        if status in ("FAILED", "PUBLISH_FAILED"):
+            payload = data.get("data") or {}
+            raise TikTokError(
+                f"la publication a échoué : {payload.get('fail_reason', 'raison non fournie')}",
+                f"publish_id : {publish_id}\n"
+                f"Réponse    : {json.dumps(data, ensure_ascii=False, indent=2)}",
+            )
 
-        print(f"  TikTok : {status}...")
+        log(f"  TikTok : {status}... ({elapsed}s)")
         time.sleep(interval)
         elapsed += interval
 
-    print("  TikTok : timeout", file=sys.stderr)
-    return False
+    raise TikTokError(
+        f"timeout après {timeout}s d'attente",
+        f"publish_id : {publish_id}\n"
+        f"Dernière réponse : {json.dumps(data, ensure_ascii=False, indent=2)}",
+    )
 
 
 def publish_tiktok(token, video_path, caption, thumb_offset=None):
     """Flux complet de publication TikTok."""
-    print("\n[TikTok]")
+    log("\n[TikTok]")
     video_size = os.path.getsize(video_path)
 
-    print("  Initialisation...")
+    log("  Initialisation...")
     publish_id, upload_url = tt_init_upload(token, caption, video_size, thumb_offset)
+    log(f"  Publish ID : {publish_id}")
 
     size_mb = video_size / (1024 * 1024)
-    print(f"  Upload ({size_mb:.1f} Mo)...")
+    log(f"  Upload ({size_mb:.1f} Mo)...")
     tt_upload_video(upload_url, video_path, video_size)
 
-    print("  Traitement...")
-    if not tt_wait_for_publish(token, publish_id):
-        return False
+    log("  Traitement...")
+    tt_wait_for_publish(token, publish_id)
 
-    print(f"  OK ! Publish ID : {publish_id}")
+    log(f"  OK ! Publish ID : {publish_id}")
     return True
 
 
 # --- YouTube ---
+
+
+class YouTubeError(RuntimeError):
+    """Erreur YouTube porteuse du détail complet renvoyé par l'API."""
+
+    def __init__(self, summary, detail=None):
+        self.summary = summary
+        self.detail = detail
+        super().__init__(summary if not detail else f"{summary}\n{indent(detail)}")
+
+
+def format_google_error(exc):
+    """Extrait le détail exploitable d'une googleapiclient.errors.HttpError."""
+    status = getattr(getattr(exc, "resp", None), "status", "?")
+    raw = getattr(exc, "content", b"") or b""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return f"HTTP {status}\nCorps : {raw[:1000]!r}"
+
+    error = payload.get("error", {})
+    lines = [f"HTTP {status} — {error.get('message', 'erreur sans message')}"]
+    for item in error.get("errors", []):
+        lines.append(
+            f"  reason={item.get('reason')} domain={item.get('domain')} "
+            f"message={item.get('message')}"
+        )
+    if error.get("status"):
+        lines.append(f"Statut : {error['status']}")
+    return "\n".join(lines)
 
 
 def yt_get_credentials():
@@ -367,35 +1009,61 @@ def yt_get_credentials():
     try:
         from google.oauth2.credentials import Credentials
         from google.auth.transport.requests import Request
-    except ImportError:
-        print("  Erreur : google-auth manquant. Lance : uv pip install -r requirements.txt", file=sys.stderr)
-        return None
+    except ImportError as exc:
+        raise YouTubeError(
+            "dépendance google-auth manquante",
+            f"{exc}\nLance : uv pip install -r requirements.txt",
+        ) from exc
 
     if not os.path.isfile(YT_TOKEN_PATH):
-        return None
+        raise YouTubeError(
+            "aucun token YouTube stocké",
+            f"Fichier attendu : {YT_TOKEN_PATH}\nLance : python youtube_auth.py",
+        )
 
-    creds = Credentials.from_authorized_user_file(YT_TOKEN_PATH, YOUTUBE_SCOPES)
+    try:
+        creds = Credentials.from_authorized_user_file(YT_TOKEN_PATH, YOUTUBE_SCOPES)
+    except (ValueError, KeyError) as exc:
+        raise YouTubeError(
+            f"token YouTube illisible ({YT_TOKEN_PATH})",
+            f"{type(exc).__name__} : {exc}\nSupprime le fichier et relance : python youtube_auth.py",
+        ) from exc
+
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception as exc:  # noqa: BLE001 - toute panne de refresh doit être explicite
+            raise YouTubeError(
+                "échec du renouvellement du token YouTube",
+                f"{type(exc).__name__} : {exc}\nRelance : python youtube_auth.py",
+            ) from exc
         with open(YT_TOKEN_PATH, "w") as f:
             f.write(creds.to_json())
-    return creds if creds and creds.valid else None
+
+    if not creds or not creds.valid:
+        raise YouTubeError(
+            "credentials YouTube invalides après chargement",
+            f"expired={getattr(creds, 'expired', '?')}, "
+            f"refresh_token={'oui' if getattr(creds, 'refresh_token', None) else 'non'}\n"
+            "Relance : python youtube_auth.py",
+        )
+    return creds
 
 
 def publish_youtube(video_path, title, description, privacy="private"):
     """Flux complet de publication YouTube."""
     try:
         from googleapiclient.discovery import build
+        from googleapiclient.errors import HttpError
         from googleapiclient.http import MediaFileUpload
-    except ImportError:
-        print("  Erreur : google-api-python-client manquant. Lance : uv pip install -r requirements.txt", file=sys.stderr)
-        return False
+    except ImportError as exc:
+        raise YouTubeError(
+            "dépendance google-api-python-client manquante",
+            f"{exc}\nLance : uv pip install -r requirements.txt",
+        ) from exc
 
-    print("\n[YouTube]")
+    log("\n[YouTube]")
     creds = yt_get_credentials()
-    if not creds:
-        print("  Erreur : pas de credentials YouTube. Lance : python youtube_auth.py", file=sys.stderr)
-        return False
 
     youtube = build("youtube", "v3", credentials=creds)
     body = {
@@ -410,18 +1078,28 @@ def publish_youtube(video_path, title, description, privacy="private"):
     }
 
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
-    print(f"  Upload ({size_mb:.1f} Mo)...")
+    log(f"  Upload ({size_mb:.1f} Mo)...")
     media = MediaFileUpload(video_path, mimetype="video/mp4", resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
     response = None
     while response is None:
-        status, response = request.next_chunk()
+        try:
+            status, response = request.next_chunk()
+        except HttpError as exc:
+            raise YouTubeError(
+                "l'API YouTube a refusé l'upload", format_google_error(exc)
+            ) from exc
         if status:
-            print(f"  YouTube : {int(status.progress() * 100)}%...")
+            log(f"  YouTube : {int(status.progress() * 100)}%...")
 
     video_id = response.get("id")
-    print(f"  OK ! Video ID : {video_id}")
+    if not video_id:
+        raise YouTubeError(
+            "réponse YouTube sans id de vidéo",
+            json.dumps(response, ensure_ascii=False, indent=2),
+        )
+    log(f"  OK ! Video ID : {video_id}")
     return True
 
 
@@ -515,8 +1193,15 @@ def main():
         "--dry-run", action="store_true",
         help="Simule la publication sans poster",
     )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="Affiche la trace détaillée des appels API (diagnostic)",
+    )
 
     args = parser.parse_args()
+
+    global VERBOSE  # noqa: PLW0603 - flag de diagnostic global au processus
+    VERBOSE = args.verbose
 
     # Mode interactif si --video et --texte ne sont pas fournis
     if not args.video and not args.texte:
@@ -566,6 +1251,22 @@ def main():
     size_mb = os.path.getsize(args.video) / (1024 * 1024)
     print(f"Caption : {caption[:80]}{'...' if len(caption) > 80 else ''}")
 
+    # Contrôle local du média : mieux vaut refuser tout de suite que découvrir
+    # un ERROR opaque cinq minutes après l'upload.
+    video_info = probe_video(args.video)
+    if video_info:
+        log(
+            f"Média : {video_info['width']}x{video_info['height']}, "
+            f"{video_info['duration']:.1f}s, {video_info['codec']}"
+            f"{'/' + video_info['audio_codec'] if video_info['audio_codec'] else ' (sans audio)'}"
+        )
+        problems = check_reels_constraints(video_info)
+        if problems and has_ig:
+            err("\nAvertissement : la vidéo viole des contraintes Instagram Reels :")
+            for problem in problems:
+                err(f"  - {problem}")
+            err("  La publication est tentée quand même, mais un échec est probable.\n")
+
     # Thumbnail
     thumb_offset = None
     cover_url = None
@@ -580,9 +1281,14 @@ def main():
             if not os.path.isfile(args.thumbnail):
                 parser.error(f"Image introuvable : {args.thumbnail}")
             if not args.dry_run:
-                print("Upload de l'image de couverture...")
-                cover_url = upload_temp(args.thumbnail)
-                print(f"  OK : {cover_url}")
+                log("Upload de l'image de couverture...")
+                try:
+                    cover_url = upload_temp(args.thumbnail, kind="image")
+                except RuntimeError as exc:
+                    err("\nErreur : impossible d'héberger l'image de couverture.")
+                    err(indent(str(exc), "  "))
+                    sys.exit(1)
+                log(f"  OK : {cover_url}")
 
     if args.dry_run:
         print(f"\n[DRY RUN] Résumé :")
@@ -600,60 +1306,88 @@ def main():
         print(f"\nAucune publication effectuée.")
         return
 
+    # Quota Instagram : un plafond atteint se manifeste sinon par des containers
+    # en ERROR sans explication, après plusieurs minutes d'attente inutile.
+    if has_ig:
+        for line in ig_usage_report(ig_token, ig_account_id).splitlines():
+            log(f"Instagram — {line}")
+
     # Upload temporaire pour Instagram (TikTok upload directement)
     video_url = None
     if has_ig:
-        print(f"\nUpload temporaire de la vidéo ({size_mb:.1f} Mo)...")
-        video_url = upload_temp(args.video)
-        print(f"  OK : {video_url}")
+        log(f"\nUpload temporaire de la vidéo ({size_mb:.1f} Mo)...")
+        try:
+            video_url = upload_temp(args.video, kind="video")
+        except RuntimeError as exc:
+            err("\nErreur : impossible d'exposer la vidéo à Instagram.")
+            err(indent(str(exc), "  "))
+            err("\nAucune publication effectuée.")
+            sys.exit(1)
+        log(f"  OK : {video_url}")
 
-    # Publication
+    # Publication. Chaque échec est capturé avec son diagnostic complet pour être
+    # réaffiché dans le résumé : l'utilisateur ne doit pas avoir à remonter la sortie.
     results = {}
 
-    if has_ig:
+    def run(platform, func, *func_args, **func_kwargs):
         try:
-            results["Instagram"] = publish_instagram(
-                ig_account_id, ig_token, video_url, caption,
-                thumb_offset=thumb_offset, cover_url=cover_url,
-            )
-        except Exception as e:
-            print(f"  Instagram ECHEC : {e}", file=sys.stderr)
-            results["Instagram"] = False
+            func(*func_args, **func_kwargs)
+        except (InstagramError, TikTokError, YouTubeError) as exc:
+            err(f"  {platform} ECHEC : {exc.summary}")
+            if exc.detail:
+                err(indent(exc.detail))
+            results[platform] = (False, exc.summary, exc.detail)
+        except Exception as exc:  # noqa: BLE001 - une plateforme en panne n'annule pas les autres
+            err(f"  {platform} ECHEC : {type(exc).__name__} : {exc}")
+            debug(traceback.format_exc())
+            results[platform] = (False, f"{type(exc).__name__} : {exc}", traceback.format_exc())
+        else:
+            results[platform] = (True, "publié", None)
+
+    if has_ig:
+        run(
+            "Instagram", publish_instagram,
+            ig_account_id, ig_token, video_url, caption,
+            thumb_offset=thumb_offset, cover_url=cover_url,
+        )
 
     if has_tt:
-        try:
-            results["TikTok"] = publish_tiktok(
-                tt_token, args.video, caption, thumb_offset=thumb_offset,
-            )
-        except Exception as e:
-            print(f"  TikTok ECHEC : {e}", file=sys.stderr)
-            results["TikTok"] = False
+        run(
+            "TikTok", publish_tiktok,
+            tt_token, args.video, caption, thumb_offset=thumb_offset,
+        )
 
     if has_yt:
-        try:
-            results["YouTube"] = publish_youtube(
-                args.video, yt_title, yt_description, privacy=args.yt_privacy,
-            )
-        except Exception as e:
-            print(f"  YouTube ECHEC : {e}", file=sys.stderr)
-            results["YouTube"] = False
+        run(
+            "YouTube", publish_youtube,
+            args.video, yt_title, yt_description, privacy=args.yt_privacy,
+        )
 
     # Résumé
-    print(f"\n--- Résumé ---")
-    for platform, success in results.items():
-        print(f"  {platform} : {'OK' if success else 'ECHEC'}")
+    log("\n--- Résumé ---")
+    for platform, (success, reason, _) in results.items():
+        log(f"  {platform} : {'OK' if success else 'ECHEC'} — {reason}")
+
+    failures = {p: d for p, (ok, _, d) in results.items() if not ok and d}
+    if failures:
+        err("\n--- Diagnostic des échecs ---")
+        for platform, detail in failures.items():
+            err(f"[{platform}]")
+            err(indent(detail))
+        if not VERBOSE:
+            err("\nRelance avec --verbose pour la trace complète des appels API.")
 
     # Déplacement seulement si au moins une publication a réussi
-    if any(results.values()):
+    if any(ok for ok, _, _ in results.values()):
         published_dir = defaults.get("published_dir")
         if published_dir:
             os.makedirs(published_dir, exist_ok=True)
             for path in (args.video, args.texte):
                 dest = os.path.join(published_dir, os.path.basename(path))
                 shutil.move(path, dest)
-                print(f"  Déplacé : {os.path.basename(path)} -> Published/")
+                log(f"  Déplacé : {os.path.basename(path)} -> Published/")
 
-    if not all(results.values()):
+    if not all(ok for ok, _, _ in results.values()):
         sys.exit(1)
 
 

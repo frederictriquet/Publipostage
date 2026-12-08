@@ -54,7 +54,41 @@ python publipostage.py --video clip.mp4 --texte caption.txt --thumbnail cover.jp
 
 # Dry run (no actual publishing)
 python publipostage.py --dry-run
+
+# Verbose mode: full trace of API calls (diagnostics)
+python publipostage.py --verbose
 ```
+
+## Diagnostics
+
+Instagram downloads the video from a temporary public URL, so most failures come from
+either the media itself or the hosting step. The tool checks both before and after
+publishing:
+
+- **Local media check** (requires `ffprobe`): codec, duration, aspect ratio and audio
+  track are validated against Reels constraints before upload.
+- **Hosting check**: the generated URL is downloaded back and verified (HTTP status,
+  MIME type, MP4 signature, size). If a host serves an HTML page instead of the file,
+  the next host in the list is used. Hosts tried in order: litterbox (72 h), uguu (3 h),
+  catbox (**permanent** — last resort, warns explicitly).
+- **API errors**: Meta/TikTok/YouTube error payloads are printed in full (message, code,
+  subcode, `fbtrace_id`), with a translation of known Instagram publishing codes
+  (`2207xxx`). When a container ends in `ERROR`, the source URL is re-checked to tell
+  apart a hosting problem from a media problem.
+- **Quota tracking**: the 24 h publishing quota (`content_publishing_limit`) is printed
+  before each Instagram run, and Meta's `x-app-usage` headers are watched — a warning is
+  raised above 75 %. Rate-limit errors (code 4) are retried with a long backoff instead of
+  being treated as fatal.
+
+### Instagram `status_code=ERROR`
+
+Meta returns no detail for this one. Measured on a valid media served from a valid URL,
+the same container request alternates between `ERROR` and `FINISHED` across attempts, and
+the failure rate climbs sharply once the app gets throttled. The tool therefore recreates
+the container up to 4 times with a 30/60/120 s backoff before giving up. If every attempt
+fails, wait a while rather than hammering the API — repeated attempts make it worse.
+- Failures are repeated in a **Diagnostic** section at the end of the run, so nothing
+  requires scrolling back.
 
 ## YouTube visibility
 
