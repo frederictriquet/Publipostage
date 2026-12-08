@@ -2,3 +2,6 @@
 thumbnail_at = "2"
 media_dir = "/Users/fred/Movies/Jukebox"
 published_dir = "/Users/fred/Movies/Jukebox/Published"
+
+[privasend]
+url = "https://privasend.dynv6.net"
