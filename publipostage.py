@@ -2,6 +2,7 @@
 """Publipostage - Publie des vidéos sur Instagram et TikTok depuis la ligne de commande."""
 
 import argparse
+import atexit
 import json
 import os
 import random
@@ -23,6 +24,10 @@ LITTERBOX_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
 UGUU_URL = "https://uguu.se/upload?output=text"
 CATBOX_URL = "https://catbox.moe/user/api.php"
 TEMP_HOST_RETENTION = "72h"
+# PrivaSend (self-hosted): the instance URL comes from config.toml, the upload token from
+# the PRIVASEND_TOKEN environment variable. Files are deleted once publishing is over.
+PRIVASEND_TTL = "24h"
+PRIVASEND_TYPES = {".mp4": "video/mp4", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 # Taille maximale (Mo) : borne haute, la limite réelle est déclarée par hébergeur.
 TEMP_MAX_SIZE_MB = 1000
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.toml")
@@ -335,6 +340,81 @@ def _plain_url_response(name, resp):
     return url
 
 
+# Fichiers déposés sur PrivaSend pendant ce run, supprimés à la sortie : (base_url, id).
+_privasend_uploads = []
+
+
+def _privasend_config():
+    """Retourne (base_url, token) ou lève TempHostError si la configuration manque."""
+    base = load_config().get("privasend", {}).get("url", "").rstrip("/")
+    token = os.environ.get("PRIVASEND_TOKEN")
+    if not base:
+        raise TempHostError("url absente de la section [privasend] de config.toml")
+    if not token:
+        raise TempHostError("variable PRIVASEND_TOKEN non définie (attendue dans ~/.zprofile)")
+    return base, token
+
+
+def _upload_privasend(file_path):
+    """Upload sur l'instance PrivaSend (PUT /api/v1/files). Retourne l'URL directe."""
+    base, token = _privasend_config()
+    ext = os.path.splitext(file_path)[1].lower()
+    content_type = PRIVASEND_TYPES.get(ext)
+    if not content_type:
+        raise TempHostError(f"type de fichier non accepté par PrivaSend : {ext or '(sans extension)'}")
+
+    with open(file_path, "rb") as f:
+        try:
+            resp = requests.put(
+                f"{base}/api/v1/files",
+                params={"name": os.path.basename(file_path), "ttl": PRIVASEND_TTL},
+                data=f,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+                timeout=600,
+            )
+        except requests.RequestException as exc:
+            raise TempHostError(f"réseau injoignable — {type(exc).__name__} : {exc}") from exc
+
+    if resp.status_code != 201:
+        raise TempHostError(f"upload refusé\n{indent(describe_response(resp, max_body=400))}")
+    try:
+        data = resp.json()
+        file_id, url = data["id"], data["url"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise TempHostError(
+            f"réponse inattendue (HTTP 201) : {resp.text[:200]!r}"
+        ) from exc
+
+    if not _privasend_uploads:
+        atexit.register(delete_privasend_uploads)
+    _privasend_uploads.append((base, file_id))
+    debug(f"privasend : id={file_id}, expire {data.get('expiresAt', '?')}")
+    return url
+
+
+def delete_privasend_uploads():
+    """Supprime les fichiers déposés sur PrivaSend pendant ce run (appelé à la sortie)."""
+    token = os.environ.get("PRIVASEND_TOKEN")
+    while _privasend_uploads:
+        base, file_id = _privasend_uploads.pop()
+        try:
+            resp = requests.delete(
+                f"{base}/api/v1/files/{file_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            err(f"  Avertissement : fichier PrivaSend {file_id} non supprimé "
+                f"({type(exc).__name__} : {exc}), il expirera après {PRIVASEND_TTL}")
+            continue
+        if resp.status_code in (204, 404):
+            debug(f"privasend : fichier {file_id} supprimé (HTTP {resp.status_code})")
+        else:
+            err(f"  Avertissement : fichier PrivaSend {file_id} non supprimé, "
+                f"il expirera après {PRIVASEND_TTL}")
+            err(indent(describe_response(resp, max_body=400)))
+
+
 def _upload_litterbox(file_path):
     """Upload sur litterbox (catbox, rétention 72 h). Retourne l'URL directe."""
     resp = _post_file(
@@ -366,6 +446,7 @@ def _upload_catbox(file_path):
 # Hébergeurs essayés dans l'ordre (fallback si l'un est en panne ou sert une URL morte).
 # max_mb : limite annoncée par l'hébergeur ; on saute ceux qui ne peuvent pas prendre le fichier.
 TEMP_HOSTS = [
+    ("privasend", _upload_privasend, 1000),
     ("litterbox", _upload_litterbox, 1000),
     ("uguu", _upload_uguu, 128),
     ("catbox", _upload_catbox, 200),
