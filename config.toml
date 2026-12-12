@@ -1,7 +1,23 @@
-[defaults]
+# Profile used when --profile is not given.
+default_profile = "jukebox"
+
+[profiles.jukebox]
 thumbnail_at = "2"
 media_dir = "/Users/fred/Movies/Jukebox"
 published_dir = "/Users/fred/Movies/Jukebox/Published"
+instagram_account_id_env = "INSTAGRAM_ACCOUNT_ID"
+instagram_token_file = "instagram_token.json"
+tiktok_token_env = "TIKTOK_ACCESS_TOKEN"
+youtube_token_file = "youtube_token.json"
+
+[profiles.distil]
+thumbnail_at = "2"
+media_dir = "/Users/fred/Movies/Distil-reels/A-publier"
+published_dir = "/Users/fred/Movies/Distil-reels/A-publier/Published"
+instagram_account_id_env = "INSTAGRAM_ACCOUNT_ID_DISTIL"
+instagram_token_file = "instagram_distil_token.json"
+tiktok_token_env = "TIKTOK_ACCESS_TOKEN_DISTIL"
+youtube_token_file = "youtube_distil_token.json"
 
 [privasend]
 url = "https://privasend.dynv6.net"

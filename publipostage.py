@@ -11,12 +11,12 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 import traceback
 
 import requests
 
 from instagram_auth import get_instagram_token
+from profiles import ProfileError, load_config, load_profile
 
 INSTAGRAM_API = "https://graph.instagram.com/v25.0"
 TIKTOK_API = "https://open.tiktokapis.com/v2"
@@ -30,8 +30,6 @@ PRIVASEND_TTL = "24h"
 PRIVASEND_TYPES = {".mp4": "video/mp4", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 # Taille maximale (Mo) : borne haute, la limite réelle est déclarée par hébergeur.
 TEMP_MAX_SIZE_MB = 1000
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.toml")
-YT_TOKEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "youtube_token.json")
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
 
@@ -116,14 +114,6 @@ def format_meta_error(resp):
         lines.append(f"{'Signification':<20}: {hint}")
     lines.append(f"{'Endpoint':<20}: {resp.request.method} {redact(resp.url)}")
     return "\n".join(lines)
-
-
-def load_config():
-    """Charge la configuration depuis config.toml."""
-    if not os.path.isfile(CONFIG_PATH):
-        return {}
-    with open(CONFIG_PATH, "rb") as f:
-        return tomllib.load(f)
 
 
 def read_caption(path):
@@ -1085,8 +1075,8 @@ def format_google_error(exc):
     return "\n".join(lines)
 
 
-def yt_get_credentials():
-    """Charge et rafraîchit les credentials YouTube depuis le token stocké."""
+def yt_get_credentials(token_path):
+    """Charge et rafraîchit les credentials YouTube depuis le token stocké du profil."""
     try:
         from google.oauth2.credentials import Credentials
         from google.auth.transport.requests import Request
@@ -1096,17 +1086,17 @@ def yt_get_credentials():
             f"{exc}\nLance : uv pip install -r requirements.txt",
         ) from exc
 
-    if not os.path.isfile(YT_TOKEN_PATH):
+    if not os.path.isfile(token_path):
         raise YouTubeError(
             "aucun token YouTube stocké",
-            f"Fichier attendu : {YT_TOKEN_PATH}\nLance : python youtube_auth.py",
+            f"Fichier attendu : {token_path}\nLance : python youtube_auth.py",
         )
 
     try:
-        creds = Credentials.from_authorized_user_file(YT_TOKEN_PATH, YOUTUBE_SCOPES)
+        creds = Credentials.from_authorized_user_file(token_path, YOUTUBE_SCOPES)
     except (ValueError, KeyError) as exc:
         raise YouTubeError(
-            f"token YouTube illisible ({YT_TOKEN_PATH})",
+            f"token YouTube illisible ({token_path})",
             f"{type(exc).__name__} : {exc}\nSupprime le fichier et relance : python youtube_auth.py",
         ) from exc
 
@@ -1118,7 +1108,7 @@ def yt_get_credentials():
                 "échec du renouvellement du token YouTube",
                 f"{type(exc).__name__} : {exc}\nRelance : python youtube_auth.py",
             ) from exc
-        with open(YT_TOKEN_PATH, "w") as f:
+        with open(token_path, "w") as f:
             f.write(creds.to_json())
 
     if not creds or not creds.valid:
@@ -1131,7 +1121,7 @@ def yt_get_credentials():
     return creds
 
 
-def publish_youtube(video_path, title, description, privacy="private"):
+def publish_youtube(video_path, title, description, token_path, privacy="private"):
     """Flux complet de publication YouTube."""
     try:
         from googleapiclient.discovery import build
@@ -1144,7 +1134,7 @@ def publish_youtube(video_path, title, description, privacy="private"):
         ) from exc
 
     log("\n[YouTube]")
-    creds = yt_get_credentials()
+    creds = yt_get_credentials(token_path)
 
     youtube = build("youtube", "v3", credentials=creds)
     body = {
@@ -1243,12 +1233,12 @@ def prompt_media_choice(available):
 
 
 def main():
-    config = load_config()
-    defaults = config.get("defaults", {})
-    media_dir = defaults.get("media_dir")
-
     parser = argparse.ArgumentParser(
         description="Publie une vidéo sur Instagram et/ou TikTok"
+    )
+    parser.add_argument(
+        "--profile",
+        help="Profil de publication défini dans config.toml (défaut : default_profile)",
     )
     parser.add_argument("--video", help="Chemin vers le fichier vidéo")
     parser.add_argument("--texte", help="Chemin vers le fichier texte (caption)")
@@ -1259,7 +1249,6 @@ def main():
     )
     thumb.add_argument(
         "--thumbnail-at",
-        default=defaults.get("thumbnail_at"),
         help="Timestamp pour la couverture (ex: 5, 0:05, 00:00:05)",
     )
     parser.add_argument(
@@ -1287,6 +1276,29 @@ def main():
 
     global VERBOSE  # noqa: PLW0603 - flag de diagnostic global au processus
     VERBOSE = args.verbose
+
+    # Profil : dossiers et identifiants des comptes à utiliser.
+    try:
+        profile = load_profile(args.profile)
+    except ProfileError as exc:
+        err(f"Erreur : {exc}")
+        sys.exit(1)
+    profile_name = profile["name"]
+    media_dir = profile.get("media_dir")
+    if args.thumbnail_at is None:
+        args.thumbnail_at = profile.get("thumbnail_at")
+
+    # Instagram visé sans ID de compte : échec explicite plutôt que de l'ignorer
+    # ou de publier sur un autre compte.
+    ig_id_env = profile["instagram_account_id_env"]
+    ig_account_id = os.environ.get(ig_id_env)
+    if args.platform in ("ig", "all") and not ig_account_id:
+        err(
+            f"Erreur : profil {profile_name!r} : variable d'environnement {ig_id_env} "
+            "non définie (ID du compte Instagram).\n"
+            f"  Définis-la dans .envrc, ou choisis une autre plateforme avec --platform."
+        )
+        sys.exit(1)
 
     if args.auto and (args.video or args.texte):
         parser.error("--auto est incompatible avec --video et --texte")
@@ -1319,13 +1331,16 @@ def main():
         parser.error(f"Fichier texte introuvable : {args.texte}")
 
     # Plateformes disponibles
-    ig_account_id = os.environ.get("INSTAGRAM_ACCOUNT_ID")
-    ig_token = get_instagram_token() if args.platform in ("ig", "all") else None
-    tt_token = os.environ.get("TIKTOK_ACCESS_TOKEN")
+    ig_token = (
+        get_instagram_token(profile["instagram_token_file"])
+        if args.platform in ("ig", "all") else None
+    )
+    tt_token = os.environ.get(profile["tiktok_token_env"])
+    yt_token_path = profile["youtube_token_file"]
 
     has_ig = bool(ig_account_id and ig_token) and args.platform in ("ig", "all")
     has_tt = bool(tt_token) and args.platform in ("tt", "all")
-    has_yt = os.path.isfile(YT_TOKEN_PATH) and args.platform in ("yt", "all")
+    has_yt = os.path.isfile(yt_token_path) and args.platform in ("yt", "all")
 
     if not args.dry_run and not has_ig and not has_tt and not has_yt:
         print("Erreur : aucune plateforme configurée ou sélectionnée", file=sys.stderr)
@@ -1453,7 +1468,7 @@ def main():
     if has_yt:
         run(
             "YouTube", publish_youtube,
-            args.video, yt_title, yt_description, privacy=args.yt_privacy,
+            args.video, yt_title, yt_description, yt_token_path, privacy=args.yt_privacy,
         )
 
     # Résumé
@@ -1472,7 +1487,7 @@ def main():
 
     # Déplacement seulement si au moins une publication a réussi
     if any(ok for ok, _, _ in results.values()):
-        published_dir = defaults.get("published_dir")
+        published_dir = profile.get("published_dir")
         if published_dir:
             os.makedirs(published_dir, exist_ok=True)
             for path in (args.video, args.texte):
