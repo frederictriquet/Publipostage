@@ -15,7 +15,7 @@ import traceback
 
 import requests
 
-from instagram_auth import get_instagram_token
+from instagram_auth import fetch_instagram_account, get_instagram_token
 from profiles import ProfileError, load_config, load_profile
 
 INSTAGRAM_API = "https://graph.instagram.com/v25.0"
@@ -1331,16 +1331,39 @@ def main():
         parser.error(f"Fichier texte introuvable : {args.texte}")
 
     # Plateformes disponibles
-    ig_token = (
-        get_instagram_token(profile["instagram_token_file"])
-        if args.platform in ("ig", "all") else None
-    )
+    ig_token = None
+    if args.platform in ("ig", "all"):
+        try:
+            ig_token = get_instagram_token(profile["instagram_token_file"], ig_account_id)
+        except RuntimeError as exc:
+            err(f"Erreur : profil {profile_name!r} : token Instagram indisponible : {exc}")
+            sys.exit(1)
     tt_token = os.environ.get(profile["tiktok_token_env"])
     yt_token_path = profile["youtube_token_file"]
 
     has_ig = bool(ig_account_id and ig_token) and args.platform in ("ig", "all")
     has_tt = bool(tt_token) and args.platform in ("tt", "all")
     has_yt = os.path.isfile(yt_token_path) and args.platform in ("yt", "all")
+
+    # Read-only token check, in dry run and real run alike: a token revoked since it
+    # was saved must stop the run before any upload or publication.
+    ig_account = None
+    if has_ig:
+        try:
+            ig_account = fetch_instagram_account(ig_token)
+        except RuntimeError as exc:
+            err(f"Erreur : profil {profile_name!r} : {exc}")
+            err(f"  Renouvelle le token : python instagram_auth.py --profile {profile_name}")
+            err("Aucune publication effectuée.")
+            sys.exit(1)
+        if str(ig_account.get("user_id")) != str(ig_account_id):
+            err(
+                f"Erreur : profil {profile_name!r} : le token Instagram appartient au compte "
+                f"@{ig_account.get('username', '?')} (user_id {ig_account.get('user_id')}), "
+                f"pas à {ig_id_env}={ig_account_id}."
+            )
+            err("Aucune publication effectuée.")
+            sys.exit(1)
 
     if not args.dry_run and not has_ig and not has_tt and not has_yt:
         print("Erreur : aucune plateforme configurée ou sélectionnée", file=sys.stderr)
@@ -1410,6 +1433,8 @@ def main():
             print(f"  YT Titre   : {yt_title}")
             print(f"  YT Desc    : {yt_description[:60]}{'...' if len(yt_description) > 60 else ''}")
             print(f"  YT Privacy : {args.yt_privacy}")
+        if ig_account:
+            print(f"  Instagram  : @{ig_account.get('username', '?')} (user_id {ig_account['user_id']}, token vérifié)")
         print(f"  Plateformes: {', '.join(platforms) if platforms else 'aucune configurée'}")
         print(f"\nAucune publication effectuée.")
         return

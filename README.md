@@ -39,6 +39,8 @@ To create or check the Instagram token of a profile:
 python instagram_auth.py --profile distil
 ```
 
+The command checks the stored token with a read-only call (`GET /me`) and shows the account; if the API refuses it (revoked token), it asks for a new one. A pasted token is checked the same way before being saved: a token refused by the API is not written and the command exits with a non-zero code. The token comes from the "Generate token" button of the `publipostage` app on developers.facebook.com (Use cases > Instagram API > API setup with Instagram login).
+
 `youtube_auth.py` always writes `youtube_token.json` (the `jukebox` profile).
 
 ### Environment variables
@@ -91,7 +93,10 @@ python publipostage.py --video clip.mp4 --texte caption.txt --thumbnail-at 5
 # Cover image from file
 python publipostage.py --video clip.mp4 --texte caption.txt --thumbnail cover.jpg
 
-# Dry run (no actual publishing)
+# Dry run (no actual publishing). When Instagram is selected, the token is checked
+# with a read-only call (also before a real run) and the account is shown in the summary;
+# a refused token or a user_id different from the profile's account ID stops the run
+# before any upload or publication.
 python publipostage.py --dry-run
 
 # Verbose mode: full trace of API calls (diagnostics)
