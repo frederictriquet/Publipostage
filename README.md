@@ -75,6 +75,10 @@ python publipostage.py
 # Use another profile from config.toml (default: default_profile)
 python publipostage.py --profile distil
 
+# Same, from any directory (loads .envrc and the virtualenv; arguments are passed through)
+./publier-jukebox.sh --auto
+./publier-distil.sh --auto
+
 # Publish a random media from the configured directory, without prompting
 python publipostage.py --auto
 
